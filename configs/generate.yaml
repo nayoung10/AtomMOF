@@ -1,0 +1,51 @@
+# @package _global_
+
+# MOF generation: building-block sequences -> AtomMOF structures -> CIF files.
+# Usage: python src/generate.py ckpt_path=logs/bwdb/medium.ckpt num_samples=100 output_dir=<dir>
+
+defaults:
+  - predict
+  - override data: bwdb
+  - override trainer: gpu
+  - _self_
+
+task_name: "generate"
+
+# AtomMOF checkpoint trained on BWDB
+ckpt_path: ???
+# Number of MOFs to generate
+num_samples: ???
+# Directory for all outputs of the run
+output_dir: ???
+# Target CO2 working capacity (mmol/g) for conditional generation; null = unconditional
+target_property: null
+
+# Optional steps
+reset_hydrogens: false # move each hydrogen to the bond length of its input building block
+steering: false # Feynman-Kac steering (see `predict_args.steering_args`)
+steering_max_batch_size: 16 # structures per batch with steering; lower it if the GPU runs out of memory
+
+# Building-block sequence generator (MOFFlow-2) and metal node templates
+seq_ckpt_unconditional: ${paths.log_dir}/generation/seq_unconditional.ckpt
+seq_ckpt_conditional: ${paths.log_dir}/generation/seq_conditional.ckpt
+metal_lib: ${paths.log_dir}/generation/metal_lib_csp.pkl
+seq_batch_size: 100
+temperature: 1.0
+seqs_json: null # use the sequences in this JSON list instead of sampling
+num_cpus: 8
+
+predict_args:
+  sampling_steps: null # null = 10 without steering, 200 with steering
+  steering_args:
+    num_particles: 16
+
+data:
+  lmdb_dir: ${output_dir}/inputs
+  lmdb_suffix: bwdb # also selects the BWDB cell convention
+  predict_split: gen
+  dynamic:
+    shuffle_batches: false
+
+hydra:
+  run:
+    dir: ${output_dir}/hydra

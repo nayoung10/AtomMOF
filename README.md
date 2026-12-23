@@ -11,6 +11,12 @@
 
 ## News
 
+- **2026-12-22 (v1.2.0):** Added **MOF generation**. You can now generate MOF structures from scratch! We use the building block generator from [MOFFlow-2](https://github.com/nayoung10/MOFFlow-2) and use AtomMOF to assemble them into MOFs. On unconditional generation, AtomMOF-M reaches up to 61.4% VNU (MOFFlow-2: 31.5%). See [MOF Generation](#mof-generation).
+
+  <p align="center">
+    <img src="assets/generation_vnu.png" width="60%" alt="VNU of MOFFlow-2 and AtomMOF-M variants on 10,000 unconditional samples" />
+  </p>
+
 - **2026-11-06 (v1.1.0):** Fixed the unit-cell orientation used in BWDB evaluation. BWDB match rates are higher than reported in arXiv v1 (e.g., AtomMOF-L 12.97% → 15.22% at stol 0.3). Evaluation scripts now require `--data`. Thanks to Tin Hadži Veljković ([@stases](https://github.com/stases)) for reporting it. See the [release notes](https://github.com/nayoung10/AtomMOF/releases/tag/v1.1.0).
 
 ## Table of Contents
@@ -25,6 +31,9 @@
   - [Pretraining](#pretraining)
   - [Fine-Tuning](#fine-tuning)
 - [Generating Predictions](#generating-predictions)
+- [MOF Generation](#mof-generation)
+  - [Unconditional generation](#unconditional-generation)
+  - [Conditional generation](#conditional-generation)
 - [Evaluation](#evaluation)
   - [BWDB](#bwdb)
   - [ODAC25](#odac25)
@@ -256,9 +265,15 @@ Published checkpoint layout:
 │   ├── small.ckpt
 │   ├── medium.ckpt
 │   └── large.ckpt
-└── odac25/
-    └── large.ckpt
+├── odac25/
+│   └── large.ckpt
+└── generation/
+    ├── seq_unconditional.ckpt
+    ├── seq_conditional.ckpt
+    └── metal_lib_csp.pkl
 ```
+
+`generation/` is only needed for [MOF Generation](#mof-generation). It holds the building block generators of [MOFFlow-2](https://github.com/nayoung10/MOFFlow-2) (weights from [`nayoung10/mofflow2-ckpt`](https://huggingface.co/nayoung10/mofflow2-ckpt)) and the metal node templates.
 
 Download all checkpoints:
 
@@ -268,6 +283,7 @@ hf download nayoung10/AtomMOF-ckpt \
   --repo-type model \
   --include "bwdb/*.ckpt" \
   --include "odac25/*.ckpt" \
+  --include "generation/*" \
   --local-dir logs
 ```
 
@@ -365,6 +381,61 @@ python src/predict.py \
 
 # Collate predictions
 python src/evaluation/collate_predictions.py --pred_dir <path/to/pred_dir>
+```
+
+## MOF Generation
+
+### Unconditional generation
+
+| Model                                 | Valid (%) ↑ | VNU (%) ↑ | NBB (%) ↑ | Structure prediction cost ↓ |
+| :------------------------------------ | ----------: | --------: | --------: | --------------------------: |
+| MOFFlow-2                             |       39.04 |     31.45 |      9.97 |                      0.95 s |
+| AtomMOF-M                             |       34.42 |     27.25 |      8.95 |                 **0.030 s** |
+| AtomMOF-M + hydrogen reset            |       57.09 |     47.53 |     17.94 |                 **0.030 s** |
+| AtomMOF-M + steering                  |       45.83 |     37.19 |     12.57 |                ≈ 12.5 GPU-s |
+| AtomMOF-M + steering + hydrogen reset |   **72.28** | **61.39** | **24.62** |                ≈ 12.5 GPU-s |
+
+Structure prediction cost is per structure on one NVIDIA H200 and excludes building block generation.
+
+We add MOF generation to AtomMOF by placing a building block generator before the structure predictor. With steering (with `uma-s-1p2`) and hydrogen post-processing, AtomMOF-M reaches 61.39% VNU, whereas MOFFlow-2 reaches 31.45%.
+
+Bare AtomMOF-M has a lower VNU than MOFFlow-2 (27.25% vs. 31.45%) because it often misplaces hydrogen atoms. MOFFlow-2 is relatively free of this issue because it keeps the given RDKit 3D conformers rigid. To mitigate this, we add a cheap post-processing step that moves each hydrogen along its predicted bond to match the bond length of the input conformer:
+
+```text
+predicted:     C ───────── H     1.31 Å
+after reset:   C ────── H        1.09 Å  (bond length of the input conformer; direction unchanged)
+```
+
+This raises validity from 34.42% to 57.09% and VNU to 47.53%, while structure prediction stays about 30× faster than MOFFlow-2 (0.030 s vs. 0.95 s per structure). Adding MLIP-guided steering on top improves VNU further to 61.39%, but at a high inference cost (≈12.5 GPU-s per structure).
+
+```bash
+# reset_hydrogens and steering are optional (default: false)
+python src/generate.py \
+  ckpt_path=logs/bwdb/medium.ckpt \
+  num_samples=<num_samples> \
+  output_dir=<path/to/output_dir> \
+  reset_hydrogens=true \
+  steering=true
+```
+
+This samples the building blocks, predicts the structures and writes one CIF file per MOF to `<output_dir>/cif/`. Building block samples that cannot be converted to 3D inputs (about 4%) are skipped and listed in `<output_dir>/skipped.json`. Without the two options, the command gives the bare AtomMOF-M output.
+
+**Note:** The command needs the files in `generation/` (see [Download Checkpoints](#download-checkpoints)). Note that steering runs with the default MLIP (eSEN). If steering runs out of GPU memory, lower `steering_max_batch_size` (default: 16). To use several GPUs, add `trainer.devices=<num_devices>`.
+
+### Conditional generation
+
+<p align="center">
+  <img src="assets/generation_co2_wc.png" width="60%" alt="CO2 working-capacity distributions of MOFs generated by AtomMOF-M for targets of 2, 3 and 4 mmol/g" />
+</p>
+
+AtomMOF can also generate MOFs for a target property. We swap in the conditional building block generator of MOFFlow-2, which conditions on CO2 working capacity, and keep the structure predictor unchanged. This is a simplification: in a full model, structure prediction would also depend on the target. Still, raising the target from 2 to 4 mmol/g shifts the working capacity of the generated MOFs upward (mean 1.36 → 2.52 mmol/g), similar to MOFFlow-2 (1.50 → 2.29 mmol/g).
+
+```bash
+python src/generate.py \
+  ckpt_path=logs/bwdb/medium.ckpt \
+  num_samples=<num_samples> \
+  target_property=<co2_working_capacity> \
+  output_dir=<path/to/output_dir>
 ```
 
 ## Evaluation

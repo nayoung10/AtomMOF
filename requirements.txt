@@ -27,6 +27,7 @@ setuptools==65.6.3
 torchdiffeq
 torchmetrics
 tqdm
+x-transformers==1.42.11
 
 # --------- loggers --------- #
 wandb
